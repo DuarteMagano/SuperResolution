@@ -18,8 +18,9 @@ from itertools import chain
 from scipy.linalg import expm
 #from qiskit.tools.monitor import job_monitor
 from dataclasses import asdict
+import scipy
 
-class Floquet_Simulation():
+class Floquet_Simulation:
     def __init__(self, T, parameters, dimension=1, backend = None, noisy = False, real_hardware = False):
         self.T = T
         self.w = 2 * np.pi / T
@@ -119,7 +120,7 @@ class Floquet_Simulation():
                 if Order_formula == "First":
                     qc.append(self.U_circular_polarized_I_order(dt, t_k), [0])
                 elif Order_formula == "Second":
-                    qc.append(self.U_circular_polarized_II_order(dt, t_k), [0])     ################ dt/2?
+                    qc.append(self.U_circular_polarized_II_order(dt, t_k), [0])     
 
         elif Polarization == "Linear":
             if Order_formula == "Second":
@@ -187,4 +188,78 @@ class Floquet_Simulation():
             fname = f"Files/QuantumSimulation_Circular_Polarization_T={self.T}_Order=Analytical_t_MAX={int(num_points / 2) * self.T}.txt"
             np.savetxt(fname, TIME, Prob)
 
+
+
+class Floquet_Heisenberg_Simulation(Floquet_Simulation):
+    def __init__(self, T, parameters, dimension=1, backend=None, noisy=False, real_hardware=False):
+        super().__init__(T, parameters, dimension, backend, noisy, real_hardware)
     
+
+    def analytical_solution(self, rtol=1e-11, atol=1e-13):
+        """Return numerical quasienergies and orthonormal Floquet modes at t=0.
+
+        Modes are columns, with quasienergies defined modulo 2*pi/T.
+        """
+        h, J = self.parameters[0], self.parameters[1]
+        D = 2 ** self.dimension
+
+        def heisenberg_linear_chain(t):
+            terms = []
+            for i in range(self.dimension - 1):
+                h_t = h[i] * np.cos(self.w * t)
+                terms.append(("X", [i], h_t))
+                terms.append(("XX", [i, i + 1], J[i][i + 1][0]))
+                terms.append(("YY", [i, i + 1], J[i][i + 1][1]))
+                terms.append(("ZZ", [i, i + 1], J[i][i + 1][2]))
+            h_t = h[self.dimension - 1] * np.cos(self.w * t)
+            terms.append(("X", [self.dimension - 1], h_t))
+
+            return SparsePauliOp.from_sparse_list(terms, num_qubits=self.dimension).to_matrix(sparse=False)
+        
+        U_0 = np.eye(D, dtype=complex)
+        y_0 = U_0.reshape(-1)
+        def rhs(t, y):
+            U = y.reshape((D, D))
+            dU_dt = -1j * heisenberg_linear_chain(t) @ U
+            return dU_dt.reshape(-1)
+        
+        sol = scipy.integrate.solve_ivp(rhs, (0.0, self.T), y_0, method="DOP853", rtol=rtol, atol=atol)
+
+        if not sol.success:
+            raise RuntimeError(sol.message)
+
+        U_F = sol.y[:, -1].reshape((D, D))
+        # A unitary propagator is normal, so its complex Schur form is diagonal
+        # up to integration error. Unlike eig, Schur keeps degenerate modes
+        # orthonormal, which is essential when computing probability weights.
+        schur_form, floquet_states = scipy.linalg.schur(U_F, output="complex")
+        eigenvalues = np.diag(schur_form)
+        return -np.angle(eigenvalues) / self.T, floquet_states
+    
+    def analytical_distribution(self, t, quasienergies, c):
+        """Return the Hadamard-test probability at stroboscopic times t=m*T.
+
+        c contains probability weights |<u_k(0)|psi_0>|**2, not amplitudes.
+        Weights of degenerate quasienergies may be summed before calling.
+        """
+        quasienergies = np.asarray(quasienergies)
+        c = np.real_if_close(np.asarray(c))
+        if c.ndim != 1 or quasienergies.shape != c.shape:
+            raise ValueError("quasienergies and c must be matching 1D arrays")
+        if np.iscomplexobj(c):
+            raise ValueError(
+                "c must contain real probability weights, but has imaginary "
+                f"components up to {np.max(np.abs(c.imag)):.6g}. "
+                "Compute np.abs(floquet_states[0, :]) ** 2 BEFORE grouping "
+                "degenerate quasienergies; do not sum complex amplitudes."
+            )
+        if not np.all(np.isfinite(c)):
+            raise ValueError("c contains non-finite probability weights (NaN or infinity)")
+        if np.any(c < 0):
+            raise ValueError(f"c contains negative probability weights: min(c)={c.min():.16g}")
+        if not np.isclose(c.sum(), 1, rtol=0, atol=1e-8):
+            raise ValueError(
+                f"Probability weights must sum to 1; got sum(c)={c.sum():.16g}. "
+                "Recompute weights from the orthonormal Floquet modes before grouping."
+            )
+        return 0.5 * (1 + np.sum(c * np.cos(np.asarray(t)[..., None] * quasienergies), axis=-1))

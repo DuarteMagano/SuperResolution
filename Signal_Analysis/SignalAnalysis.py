@@ -5,7 +5,7 @@ import scipy
 from sklearn.linear_model import Lasso
 from scipy.linalg import toeplitz
 from tqdm import trange
-from scipy.optimize import curve_fit, lsq_linear
+from scipy.optimize import curve_fit, lsq_linear, linear_sum_assignment
 from functools import partial
 import Quantum_Simulation
 from IPython.display import clear_output
@@ -277,7 +277,7 @@ def remove_near_freq(omega_k, P_k, threshold=0.01 * 2 * np.pi):
                     keep[i] = False
                     break  
 
-    return omega_sorted[keep]
+    return omega_sorted[keep], P_sorted[keep]
 
 def fit_cosine_sum(t, signal, omega):
     A = np.column_stack([np.cos(w * t) for w in omega])
@@ -301,35 +301,153 @@ def get_ck(time, signal, omega_k, max_ck=1):
 #     return c_fit
 
 
-
-def get_error(c_k, omega_k, c_k_exp, omega_k_exp):
-    match_omega_k = []
-    match_c_k = []
-    for omega_expected in omega_k_exp:
-         index = np.argmin(np.abs(omega_k - omega_expected))
-         match_omega_k.append(omega_k[index])
-         match_c_k.append(c_k[index])
-    
-    match_omega_k = np.array(match_omega_k)
-    match_c_k = np.array(match_c_k)
-    error_omega = np.sum(np.abs(match_c_k) * np.abs(match_omega_k - omega_k_exp)) / np.sum(np.abs(c_k_exp * omega_k_exp))
-    error_c_k = np.sum(np.abs(c_k_exp - match_c_k)) / np.sum(np.abs(c_k_exp))
-    error_noise = 0
+def select_w_k_and_c_k(w_k, c_k, threshold=0.1, expected_number_w_k=None):
+    c_k = c_k[np.argsort(w_k)]
+    w_k, c_k = remove_near_freq(w_k, c_k, threshold=0.2)
+    c_k /= np.sum(c_k)
+    w_k, c_k = w_k[w_k > 0], c_k[w_k > 0]
+    if expected_number_w_k is None:
+        return w_k, c_k
+    w_k, c_k = w_k[np.argsort(c_k)][-expected_number_w_k:], c_k[np.argsort(c_k)][-expected_number_w_k:]
+    return w_k, c_k
 
 
-    index_noise = ~np.isin(omega_k, match_omega_k)
-    omega_k_noise = omega_k[index_noise]
-    c_k_noise = c_k[index_noise]
-    if omega_k_noise.tolist() != []:
-        error_noise = np.sum(np.abs(c_k_noise * omega_k_noise)) / np.sum(c_k_exp * omega_k_exp)
+def group_cosine_spectrum(quasienergies, weights, atol=1e-8):
+    """Return sorted nonnegative cosine frequencies and summed weights.
 
-    return error_omega + error_c_k + error_noise
+    Merge degeneracies and opposite-sign frequencies, since cos(-w*t)=cos(w*t).
+    Floquet quasienergies should already be in the principal zone [-pi/T, pi/T].
+    weights must be probabilities (squared mode overlaps), not amplitudes.
+    atol is an absolute frequency tolerance for numerical degeneracy, not the
+    spectral resolution of a finite observation window. Each group's full
+    frequency span is at most atol; its representative is a weighted mean.
+    Exactly zero-weight groups are omitted; other weights are never rescaled.
+    """
+    frequencies = np.real_if_close(np.asarray(quasienergies))
+    weights = np.real_if_close(np.asarray(weights))
+    if frequencies.ndim != 1 or weights.shape != frequencies.shape:
+        raise ValueError("quasienergies and weights must be matching 1D arrays")
+    if np.iscomplexobj(frequencies) or not np.all(np.isfinite(frequencies)):
+        raise ValueError("quasienergies must be finite real numbers")
+    if (np.iscomplexobj(weights) or not np.all(np.isfinite(weights))
+            or np.any(weights < 0)):
+        raise ValueError("weights must be finite nonnegative probabilities, not amplitudes")
+    if not np.isfinite(atol) or atol < 0:
+        raise ValueError("atol must be finite and nonnegative")
+
+    frequencies = np.abs(frequencies)
+    order = np.argsort(frequencies)
+    frequencies, weights = frequencies[order], weights[order]
+    grouped_frequencies, grouped_weights = [], []
+    i = 0
+    while i < frequencies.size:
+        j = i + 1
+        while j < frequencies.size and frequencies[j] - frequencies[i] <= atol:
+            j += 1
+        total_weight = weights[i:j].sum()
+        if total_weight > 0:
+            grouped_frequencies.append(np.average(frequencies[i:j], weights=weights[i:j]))
+            grouped_weights.append(total_weight)
+        i = j
+    return np.asarray(grouped_frequencies), np.asarray(grouped_weights)
 
 
-def study_error(time, signal, c_k_exp, omega_k_exp, lam, left_lim = -np.pi, right_lim = np.pi, dt = 1, num_vu = 250) :
+def select_unique_quasienergies(w_k, c_k, threshold=1e-6):
+    w_k = np.asarray(w_k)
+    c_k = np.asarray(c_k)
+
+    order = np.argsort(w_k)
+    w_k = w_k[order]
+    c_k = c_k[order]
+
+    w_sel = []
+    c_sel = []
+    i = 0
+    n = len(w_k)
+
+    while i < n:
+        j = i + 1
+        while j < n and abs(w_k[j] - w_k[i]) <= threshold:
+            j += 1
+
+        group = np.arange(i, j)
+        best_idx = group[np.argmax(c_k[group])]
+        w_sel.append(w_k[best_idx])
+        c_sel.append(np.sum(c_k[group]))
+
+        i = j
+
+    return np.array(w_sel), np.array(c_sel)
+
+
+def get_error_components(c_k, omega_k, c_k_exp, omega_k_exp, *,
+                         frequency_scale=np.pi, group_atol=1e-8):
+    """Coefficient-sensitive cosine-spectrum error with partial 1:1 matching.
+
+    Group |omega| degeneracies and sum nonnegative probability weights first.
+    With reference total S, a real-to-real match (i,j) costs
+      ((p_i+q_j)/2)*abs(w_i-v_j)/(S*frequency_scale) + abs(p_i-q_j)/S.
+    An unmatched reference costs p_i/S; an unmatched estimate costs q_j/S.
+    An augmented linear assignment minimizes the total over partial matchings.
+    No weights are renormalized. frequency_scale must be fixed across a study;
+    use pi/dt for samples spaced by dt (default pi assumes dt=1).
+
+    Returns scalar components and counts after grouping. See README.md for the
+    formula, interpretation, edge cases and usage examples.
+    """
+    if not np.isfinite(frequency_scale) or frequency_scale <= 0:
+        raise ValueError("frequency_scale must be finite and positive")
+    truth, p = group_cosine_spectrum(omega_k_exp, c_k_exp, atol=group_atol)
+    estimated, q = group_cosine_spectrum(omega_k, c_k, atol=group_atol)
+    total = p.sum()
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("The reference must have finite positive total probability weight")
+    n, m = len(p), len(q)
+    frequency_cost = ((p[:, None] + q[None, :]) / (2 * total)
+                      * (abs(truth[:, None] - estimated[None, :]) / frequency_scale))
+    coefficient_cost = abs(p[:, None] - q[None, :]) / total
+
+    # Dedicated dummy column/row for each missing/extra peak. The dummy-to-
+    # dummy block fills unused slots at zero cost. Infinite entries forbid
+    # assigning a peak to another peak's missing/extra slot.
+    cost = np.full((n + m, n + m), np.inf)
+    cost[:n, :m] = frequency_cost + coefficient_cost
+    cost[np.arange(n), m + np.arange(n)] = p / total
+    cost[n + np.arange(m), np.arange(m)] = q / total
+    cost[n:, m:] = 0
+    rows, columns = linear_sum_assignment(cost)
+    matched = (rows < n) & (columns < m)
+    true_indices, estimated_indices = rows[matched], columns[matched]
+    missing, extra = np.ones(n, dtype=bool), np.ones(m, dtype=bool)
+    missing[true_indices] = False
+    extra[estimated_indices] = False
+
+    error_omega = float(frequency_cost[true_indices, estimated_indices].sum())
+    error_c_k = float(coefficient_cost[true_indices, estimated_indices].sum())
+    error_missing = float(p[missing].sum() / total)
+    error_extra = float(q[extra].sum() / total)
+    return {
+        "error_omega": error_omega, "error_c_k": error_c_k,
+        "error_missing": error_missing, "error_extra": error_extra,
+        "error_unmatched": error_missing + error_extra,
+        "reconstruction_error": error_omega + error_c_k + error_missing + error_extra,
+        "matched_peaks": int(matched.sum()), "missing_peaks": int(missing.sum()),
+        "extra_peaks": int(extra.sum()),
+    }
+
+
+def get_error(c_k, omega_k, c_k_exp, omega_k_exp, *, frequency_scale=np.pi, group_atol=1e-8):
+    """Return the total partial-matching error; see get_error_components."""
+    return get_error_components(c_k, omega_k, c_k_exp, omega_k_exp,
+                                frequency_scale=frequency_scale,
+                                group_atol=group_atol)["reconstruction_error"]
+
+
+# PROBABLY THERE IS A BUG WITH THE FIT!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+def study_error(time, signal, c_k_exp, omega_k_exp, lam, left_lim = -np.pi, right_lim = np.pi, dt = 1, num_vu = 250, threshold=0.01) :
     num_points = np.size(signal) * dt
     Anm = Atomic_Norm_Minimization(time, signal)
-    dw, x = Anm.scale_signal(signal - 1 / 2, num_points / 2, left_lim , right_lim )
+    dw, x = Anm.scale_signal(signal, num_points / 2, left_lim , right_lim )
     p = Anm.get_polynomial(x, noise=True, lam=lam)
     nu = np.linspace(0, 1, num_vu)
     P = np.abs([np.sum(np.exp(-1j * 2 * np.pi * v * np.arange(np.size(x))) * p) for v in nu])
@@ -339,10 +457,12 @@ def study_error(time, signal, c_k_exp, omega_k_exp, lam, left_lim = -np.pi, righ
     filter = np.abs(1 - P)
     omega_ordered =  omega_Anm[np.argsort(filter)]
     P_ordered = P[np.argsort(filter)]
-    omega_k = omega_ordered[np.abs(1 - P_ordered) < 0.05]
-    P_k = P_ordered[np.abs(1 - P_ordered) < 0.05]
+    omega_k = omega_ordered[np.abs(1 - P_ordered) < threshold]
+    P_k = P_ordered[np.abs(1 - P_ordered) < threshold]
 
-    omega_k = remove_near_freq(omega_k, P_k)
+    omega_k = remove_near_freq(omega_k, P_k)[0]
     omega_k = omega_k[omega_k > 0]
     c_k = get_ck(time, signal, omega_k)        #######
-    return get_error(c_k, omega_k, c_k_exp, omega_k_exp), omega_k, c_k
+    return get_error(c_k, omega_k, c_k_exp, omega_k_exp, frequency_scale=np.pi/dt), omega_k, c_k
+
+

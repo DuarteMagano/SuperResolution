@@ -37,6 +37,143 @@ Super resolution techniques for quantum simulation.
 
 
 
+## Spectral reconstruction error
+
+The reconstruction score measures frequency displacement, coefficient mismatch,
+missing peaks, and extra peaks. It is implemented by `get_error_components` and
+`get_error` in [SignalAnalysis.py](Signal_Analysis/SignalAnalysis.py).
+[AnalyticalSpectrum.py](Signal_Analysis/AnalyticalSpectrum.py) uses the same
+implementation for the DFT/ANM window studies in `report_Heisenberg.ipynb`.
+
+### Inputs and frequency scale
+
+Write the reference and estimated cosine spectra as
+
+$$
+P_0(t)=\frac12\left(1+\sum_i p_i\cos(\omega_i t)\right),\qquad
+\widehat P_0(t)=\frac12\left(1+\sum_j q_j\cos(\nu_j t)\right).
+$$
+
+The coefficients are **nonnegative probability weights**, not complex amplitudes
+or raw DFT heights. Before matching, the implementation groups equal absolute
+frequencies, including opposite-sign pairs, and sums their weights. The default
+absolute grouping tolerance is `1e-8` in angular-frequency units. Exactly
+zero-weight groups are omitted. Supply frequencies in the principal sampled
+band; the function folds signs but does not fold arbitrary sampling aliases.
+
+Let $S=\sum_i p_i>0$. The weights are not automatically normalized: an incorrect
+estimated total weight remains part of the error. Choose a fixed positive angular
+frequency scale $\Omega_s$ for the entire comparison. For sampling interval
+$\Delta t$, the notebook uses the Nyquist frequency
+$\Omega_s=\pi/\Delta t$. In the stroboscopic analysis, $\Delta t=T$.
+The API default `frequency_scale=np.pi` assumes unit sampling interval.
+
+This scale stays fixed when the observation window changes and remains defined
+for a reference consisting only of a zero-frequency peak.
+
+### Definition
+
+For a **partial one-to-one matching** $\mathcal M$, define
+
+$$
+E_\omega(\mathcal M)=\frac{1}{S}\sum_{(i,j)\in\mathcal M}
+\frac{p_i+q_j}{2}\frac{|\omega_i-\nu_j|}{\Omega_s},
+$$
+
+$$
+E_c(\mathcal M)=\frac{1}{S}\sum_{(i,j)\in\mathcal M}|p_i-q_j|,
+\qquad
+E_{\mathrm{missing}}(\mathcal M)=\frac{1}{S}\sum_{i\text{ unmatched}}p_i,
+\qquad
+E_{\mathrm{extra}}(\mathcal M)=\frac{1}{S}\sum_{j\text{ unmatched}}q_j.
+$$
+
+The returned score is
+
+$$
+E=\min_{\mathcal M}\left(E_\omega+E_c+E_{\mathrm{missing}}+E_{\mathrm{extra}}\right).
+$$
+
+A peak is never reused. Matching is optimized for the **combined cost**, rather
+than choosing nearest frequencies first. Peaks can remain unmatched even when
+the two spectra contain the same number of peaks, if missing-plus-extra cost is
+lower than pairing them. Frequency displacement is weighted by the average of
+the true and estimated coefficients. Missing and extra penalties depend on
+weight, including at zero frequency.
+
+This is a normalized reconstruction score, not a claim that all mathematical
+metric axioms hold. Leaving every peak unmatched gives the bound
+$0\leq E\leq1+\sum_j q_j/S$; if both spectra have the same total weight, $E\leq2$.
+The notebook's `E < 0.1` threshold applies to this aggregate score. It does **not**
+mean that every frequency has less than 10% relative error. A separate all-lines
+diagnostic checks that stricter condition. Small-weight missing peaks may
+appropriately contribute little to the aggregate score.
+
+### Assignment implementation
+
+With $n$ reference peaks and $m$ estimated peaks, the function constructs an
+$(n+m)\times(n+m)$ cost matrix:
+
+1. The upper-left block contains the pair costs from $E_\omega+E_c$.
+2. Each reference has its own dummy column with cost $p_i/S$ for a missing peak.
+3. Each estimate has its own dummy row with cost $q_j/S$ for an extra peak.
+4. Dummy-to-dummy costs are zero; invalid dummy assignments have infinite cost.
+
+[`scipy.optimize.linear_sum_assignment`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.linear_sum_assignment.html)
+finds the minimum-cost assignment. The implementation tracks matched **indices**
+and returns each contribution and the matched/missing/extra peak counts after
+grouping. An empty estimate gives $E=1$. An empty or zero-total-weight reference,
+negative/nonfinite weights, complex amplitudes, or a nonpositive/nonfinite
+frequency scale raises `ValueError`.
+
+### Usage
+
+```python
+import numpy as np
+from Signal_Analysis.SignalAnalysis import get_error, get_error_components
+
+# c_hat and c_true contain probability weights. Use the actual sample spacing.
+error = get_error(c_hat, omega_hat, c_true, omega_true,
+                  frequency_scale=np.pi / T)
+parts = get_error_components(c_hat, omega_hat, c_true, omega_true,
+                             frequency_scale=np.pi / T)
+
+# Scalar fields: error_omega, error_c_k, error_missing, error_extra,
+# error_unmatched (missing + extra), reconstruction_error,
+# matched_peaks, missing_peaks, extra_peaks.
+```
+
+Examples with unit sampling interval:
+
+```python
+# Missing a weak peak incurs only its missing weight.
+get_error([0.999], [1.0], [0.999, 0.001], [1.0, 2.0])  # 0.001
+
+# An extra DC peak is penalized, even though its frequency is zero.
+get_error([1.0, 0.2], [1.0, 0.0], [1.0], [1.0])  # 0.2
+
+# Duplicate-frequency weights are summed, independent of input order.
+get_error([1.0, 0.2], [1.0, 1.0], [1.0], [1.0])  # approximately 0.2
+
+# No reconstructed peaks: all reference weight is missing.
+get_error([], [], [1.0], [0.0])  # 1.0
+```
+
+The four positional arguments remain compatible with earlier calls, but the
+score replaces the old nearest-neighbour definition. Previous numerical scores
+and threshold crossings are not directly comparable; rerun the analysis after
+updating. The notebook records the scale and metric in its saved parameters.
+
+Regression tests cover the counterexamples above, one-to-one matching, sign and
+duplicate grouping, zero-frequency references, invalid inputs, permutation and
+weight-scale invariance, and agreement with exhaustive partial matching on small
+spectra:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+MPLCONFIGDIR=/tmp/superresolution-mpl .venv/bin/python scripts/run_heisenberg_analytical_section.py
+```
+
 ## Setup
 Run these commands to create and activate a virtual environment, then install packages from `requirements.txt`:
 
@@ -52,4 +189,4 @@ To access IBM Quantum Processors, create secret.json with following content
     "INSTANCE":"your_instance"
 }
 
-To generate a token and an instance sign in on https://quantum.cloud.ibm.com/ 
+To generate a token and an instance sign in on https://quantum.cloud.ibm.com/
