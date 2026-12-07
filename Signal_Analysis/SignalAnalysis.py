@@ -5,7 +5,8 @@ import scipy
 from sklearn.linear_model import Lasso
 from scipy.linalg import toeplitz
 from tqdm import trange
-from scipy.optimize import curve_fit, lsq_linear, linear_sum_assignment
+from scipy.optimize import curve_fit, lsq_linear, linear_sum_assignment, linprog
+from scipy.sparse import diags, eye, hstack
 from functools import partial
 import Quantum_Simulation
 from IPython.display import clear_output
@@ -17,9 +18,16 @@ class Fourier_Transform():
         self.signal = signal
         self.norm = norm
 
-    def get_DFT(self, plot = True, w_exp=[]):
+    def get_DFT(self, plot = True, w_exp=[], *, normalize=True):
+        """Return angular-frequency bins and magnitudes.
+
+        normalize=True preserves unit-peak scaling. normalize=False returns
+        |FFT(signal)|/N, so heights can be compared with exponential coefficients.
+        The optional constructor norm scales either representation.
+        """
         F_w = np.abs(np.fft.fft(self.signal, self.signal.size))
-        F_w /= (np.max(F_w) * self.norm)
+        scale = max(float(np.max(F_w)), np.finfo(float).tiny) if normalize else self.signal.size
+        F_w /= (scale * self.norm)
         omega = np.fft.fftfreq(self.t.size, self.t[1] - self.t[0]) * 2 * np.pi
         index_sorted = np.argsort(omega)
         omega, F_w = omega[index_sorted], F_w[index_sorted]
@@ -75,17 +83,28 @@ class Compressive_Sensing():
 
 
 class Atomic_Norm_Minimization():
+    # Included in notebook cache provenance when support extraction changes.
+    support_extraction_version = 2
+
     def __init__(self, t, z):
-        self.t = t
-        self.z = z
-        self.n = np.size(z)
+        self.t = np.asarray(t, dtype=float)
+        self.z = np.asarray(z, dtype=complex)
+        if (self.t.ndim != 1 or self.z.shape != self.t.shape or self.t.size < 3
+                or not np.all(np.isfinite(self.t)) or not np.all(np.isfinite(self.z))):
+            raise ValueError("t and z must be matching finite 1D arrays with >=3 samples")
+        self.dt = self.t[1] - self.t[0]
+        if self.dt <= 0 or not np.allclose(np.diff(self.t), self.dt, rtol=1e-9, atol=1e-12):
+            raise ValueError("ANM requires an increasing, uniformly sampled time grid")
+        self.n = self.z.size
 
 
     def cp_toeplitz(self, u):
-        return cp.vstack([
-            cp.hstack([u[abs(i - j)] for j in range(self.n)])
-            for i in range(self.n)
-        ])
+        """Hermitian Toeplitz matrix with u as its first column."""
+        offsets = np.arange(self.n)[:, None] - np.arange(self.n)[None, :]
+        entries = cp.reshape(u[np.abs(offsets).ravel()], (self.n, self.n), order="C")
+        return (cp.multiply(offsets > 0, entries)
+                + cp.multiply(offsets < 0, cp.conj(entries))
+                + cp.multiply(offsets == 0, cp.real(entries)))
 
 
     def cp_build_block_matrix_ADMM(self, U, x, t):
@@ -178,16 +197,72 @@ class Atomic_Norm_Minimization():
         return x_val
     
 
-    def get_u_atomic_norm_minimization(self, x):
-        x = cp.Constant(x)
-        u = cp.Variable(self.n, complex = True)
-        t = cp.Variable(1)
-        T = self.cp_toeplitz(u)
-        L = cp.real(1 / (2 * self.n) * cp.trace(T) + (1 / 2) * t)
+    def get_u_atomic_norm_minimization(self, x, lam=0.0, *, solver_eps=1e-8, max_iters=30000):
+        """Solve the primal ANM SDP and return its Toeplitz first column.
 
-        problem = cp.Problem(cp.Minimize(L), [self.cp_build_block_matrix_ADMM(T, x, t) >> 0, t >= 0])
-        problem.solve(solver = cp.SCS)
-        return u.value
+        lam=0 minimizes the atomic norm subject to exact sample interpolation.
+        lam>0 minimizes .5*||x-z||_2**2 + lam*||x||_A. Both use an optimized
+        Hermitian Toeplitz matrix, not a matrix formed from observed moments.
+        Inputs are scaled for the solver; lambda and outputs retain their units.
+        """
+        data = np.asarray(x, dtype=complex)
+        if data.shape != (self.n,) or not np.all(np.isfinite(data)):
+            raise ValueError("x must contain one finite complex value per sample")
+        self._validate_solver_parameters(lam, solver_eps, max_iters)
+        scale = float(np.max(np.abs(data)))
+        if scale == 0:
+            self.toeplitz_matrix_ = np.zeros((self.n, self.n), dtype=complex)
+            self.denoised_signal_ = np.zeros(self.n, dtype=complex)
+            self.dual_coefficients_ = np.zeros(self.n, dtype=complex)
+            self.solver_status_ = "zero signal"
+            self.atomic_norm_value_ = 0.0
+            self.solver_diagnostics_ = {"status": "zero signal", "objective": 0., "iterations": 0}
+            return self.toeplitz_matrix_[:, 0].copy()
+        observed = data / scale
+        penalty = lam / scale
+        signal = cp.Variable(self.n, complex=True)
+        u = cp.Variable(self.n, complex=True)
+        scalar = cp.Variable()
+        matrix = self.cp_toeplitz(u)
+        atomic_norm = (cp.real(u[0]) + scalar) / 2
+        constraints = [self.cp_build_block_matrix_ADMM(matrix, signal, scalar) >> 0]
+        if lam == 0:
+            interpolation = signal == observed
+            constraints.append(interpolation)
+            objective = atomic_norm
+        else:
+            objective = .5 * cp.sum_squares(cp.abs(signal - observed)) + penalty * atomic_norm
+        problem = cp.Problem(cp.Minimize(objective), constraints)
+        problem.solve(solver=cp.SCS, eps=solver_eps, max_iters=max_iters)
+        self._check_solution(problem, matrix.value, signal.value)
+        self.toeplitz_matrix_ = np.asarray(matrix.value) * scale
+        self.denoised_signal_ = np.asarray(signal.value) * scale
+        self.atomic_norm_value_ = float(atomic_norm.value * scale)
+        self.dual_coefficients_ = (-np.asarray(interpolation.dual_value) if lam == 0
+                                  else (observed - signal.value) / penalty)
+        self.solver_status_ = problem.status
+        self.solver_diagnostics_ = {
+            "status": problem.status,
+            "objective": float(problem.value * (scale if lam == 0 else scale**2)),
+            "iterations": problem.solver_stats.num_iters, "solver_eps": solver_eps,
+            "max_iters": max_iters,
+        }
+        return self.toeplitz_matrix_[:, 0].copy()
+
+    @staticmethod
+    def _validate_solver_parameters(lam, solver_eps, max_iters):
+        if not np.isfinite(lam) or lam < 0:
+            raise ValueError("lam must be finite and nonnegative")
+        if not np.isfinite(solver_eps) or solver_eps <= 0:
+            raise ValueError("solver_eps must be finite and positive")
+        if int(max_iters) != max_iters or max_iters < 1:
+            raise ValueError("max_iters must be a positive integer")
+
+    @staticmethod
+    def _check_solution(problem, *values):
+        if (problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE)
+                or any(value is None or not np.all(np.isfinite(value)) for value in values)):
+            raise RuntimeError(f"ANM solver did not return a finite solution: {problem.status}")
     
 
 
@@ -201,7 +276,8 @@ class Atomic_Norm_Minimization():
             ])
     
 
-    def get_polynomial(self, x, noise = False, lam = 0):
+    def get_polynomial(self, x, noise = False, lam = 0, *, solver_eps=1e-8, max_iters=30000):
+        self._validate_solver_parameters(lam, solver_eps, max_iters)
         x = cp.Constant(x)
         p = cp.Variable(self.n, complex = True)
         H = cp.Variable((self.n, self.n), hermitian = True)
@@ -216,7 +292,14 @@ class Atomic_Norm_Minimization():
             #L = cp.real(cp.conj(x - lam * p) @ p) - lam * cp.norm2(p)
             
         problem = cp.Problem(cp.Maximize(L), constraints)
-        problem.solve(solver = cp.SCS)
+        problem.solve(solver=cp.SCS, eps=solver_eps, max_iters=max_iters)
+        self._check_solution(problem, p.value)
+        self.solver_status_ = problem.status
+        self.solver_diagnostics_ = {
+            "status": problem.status, "objective": float(problem.value),
+            "iterations": problem.solver_stats.num_iters,
+            "solver_eps": solver_eps, "max_iters": max_iters,
+        }
         return p.value
     
     def scale_signal(self, x, T, w_in, w_f):
@@ -226,34 +309,237 @@ class Atomic_Norm_Minimization():
     
     def scale_freq(self, nu, w_in, w_f, dw):
         return (w_in - dw / 2  + nu * (w_f - w_in + dw)) #* (self.n) / (self.n-1)   #shift
-    
-    def get_spectrum(self, left_lim, right_lim, lam, num_nu = 250, threshold = 1e-2, w_exp = [], plot = True, return_coeff = False):
-        dw, x = self.scale_signal(self.z, self.t[-1], left_lim , right_lim)
-        p = self.get_polynomial(x, noise=True, lam=lam)
-        nu = np.linspace(0, 1, num_nu)
-        P = np.abs([np.sum(np.exp(-1j * 2 * np.pi * v * np.arange(np.size(x))) * p) for v in nu])
-        P /= P.max()
-        omega_Anm = self.scale_freq(nu, left_lim, right_lim, dw)
 
-        filter = np.abs(1 - P)
-        omega_ordered =  omega_Anm[np.argsort(filter)]
-        P_ordered = P[np.argsort(filter)]
-        omega_k = omega_ordered[np.abs(1 - P_ordered) < threshold]
-        P_k = P_ordered[np.abs(1 - P_ordered) < threshold]
+    def _support_certificate(self, frequencies, solver_eps, amplitudes=None):
+        """Check a candidate against the SDP signal and atomic norm, never truth."""
+        design = np.exp(1j * np.outer(self.t, frequencies))
+        if amplitudes is None:
+            amplitudes = np.linalg.lstsq(design, self.denoised_signal_, rcond=None)[0]
+        scale = max(float(np.max(np.abs(self.denoised_signal_))), np.finfo(float).tiny)
+        residual = float(np.linalg.norm(design @ amplitudes - self.denoised_signal_)
+                         / max(np.linalg.norm(self.denoised_signal_), np.finfo(float).tiny))
+        mass = float(np.sum(np.abs(amplitudes)))
+        gap = float(abs(mass - self.atomic_norm_value_))
+        tolerance = max(20 * solver_eps, 100 * self.n * np.finfo(float).eps)
+        valid = (np.all(np.isfinite(amplitudes)) and np.isfinite(residual)
+                 and residual <= tolerance
+                 and gap <= tolerance * max(scale, self.atomic_norm_value_))
+        return valid, {"relative_sample_residual": residual, "atomic_mass": mass,
+                       "atomic_norm_gap": gap, "certificate_tolerance": tolerance}
 
+    @staticmethod
+    def _gaussian_cosine_moments(moments):
+        """Gaussian quadrature in a Chebyshev basis for 2*q supplied moments."""
+        q = len(moments) // 2
+        i, j = np.indices((q, q))
+        plus, minus = i + j, np.abs(i - j)
+        gram = (moments[plus] + moments[minus]) / 2
+        shifted = (moments[plus + 1] + moments[np.abs(plus - 1)]
+                   + moments[minus + 1] + moments[np.abs(minus - 1)]) / 4
+        nodes, vectors = scipy.linalg.eigh(shifted, gram)
+        weights = (gram[0] @ vectors) ** 2
+        return nodes, weights
+
+    def _positive_cosine_support(self, solver_eps):
+        """Certify a compact positive-cosine representative of an ANM optimum.
+
+        On an odd grid centered at zero, even real samples are Chebyshev
+        moments under x=cos(omega*dt). Gauss (odd M) or Radau with fixed
+        x=-1 (even M) represents all moments. A positive measure whose mass
+        equals z(0) attains the atomic-norm lower bound |z(0)|. This selects
+        an alternative optimal completion, not the original SDP matrix's
+        decomposition, and does NOT identify a unique physical spectrum.
+        """
+        if self.n % 2 == 0 or not np.allclose(self.t, -self.t[::-1], rtol=1e-10, atol=1e-10*self.dt):
+            return None
+        scale = float(np.max(np.abs(self.denoised_signal_)))
+        if scale == 0:
+            return None
+        data = self.denoised_signal_ / scale
+        tolerance = max(20 * solver_eps, 100 * self.n * np.finfo(float).eps)
+        M = self.n // 2
+        if (np.max(abs(data.imag)) > tolerance or np.max(abs(data - data[::-1])) > tolerance
+                or data[M].real <= tolerance):
+            return None
+        moments = (data[M:].real + data[M::-1].real) / 2
+        try:
+            if M % 2:
+                nodes, weights = self._gaussian_cosine_moments(moments)
+                method = "positive_cosine_gauss"
+            else:
+                k = np.arange(M)
+                modified = moments[k] + (moments[k + 1] + moments[abs(k - 1)]) / 2
+                nodes, weights = self._gaussian_cosine_moments(modified)
+                if np.any(nodes + 1 <= 100 * np.finfo(float).eps):
+                    return None
+                weights = weights / (1 + nodes)
+                nodes = np.r_[nodes, -1.]
+                weights = np.r_[weights, moments[0] - weights.sum()]
+                method = "positive_cosine_radau"
+        except (np.linalg.LinAlgError, ValueError):
+            return None
+        if (not np.all(np.isfinite(nodes)) or not np.all(np.isfinite(weights))
+                or np.any(abs(nodes) > 1 + tolerance) or np.any(weights < -tolerance)):
+            return None
+        frequencies = np.arccos(np.clip(nodes, -1., 1.)) / self.dt
+        weights = np.maximum(weights, 0.) * scale
+        support, amplitudes = [], []
+        endpoint_tolerance = 100 * np.finfo(float).eps / self.dt
+        for frequency, weight in zip(frequencies, weights):
+            if weight == 0:
+                continue
+            if frequency <= endpoint_tolerance or abs(frequency - np.pi/self.dt) <= endpoint_tolerance:
+                support.append(frequency)
+                amplitudes.append(weight)
+            else:
+                support.extend([-frequency, frequency])
+                amplitudes.extend([weight/2, weight/2])
+        support = np.asarray(support)
+        if support.size == 0:
+            return None
+        valid, diagnostics = self._support_certificate(support, solver_eps, np.asarray(amplitudes))
+        if not valid:
+            return None
+        return support, {"method": method, "nonunique": True, **diagnostics}
+
+    def _full_rank_vandermonde_support(self, matrix, solver_eps):
+        """Decompose the original full-rank ANM matrix with a fixed DC anchor.
+
+        T - p*a*a.H is PSD of rank N-1 for p=1/(a.H*T^-1*a). Appending the
+        anchor to its Vandermonde support gives one nonunique decomposition.
+        """
+        anchor = np.ones(self.n, dtype=complex)
+        power = 1 / np.real(np.vdot(anchor, np.linalg.solve(matrix, anchor)))
+        reduced = matrix - power * np.outer(anchor, anchor.conj())
+        _, vectors = np.linalg.eigh((reduced + reduced.conj().T) / 2)
+        basis = vectors[:, 1:]
+        roots = np.linalg.eigvals(np.linalg.lstsq(basis[:-1], basis[1:], rcond=None)[0])
+        support = np.r_[0., np.angle(roots)/self.dt]
+        atoms = np.exp(1j * np.outer(np.arange(self.n)*self.dt, support))
+        powers = np.linalg.lstsq(np.vstack([atoms.real, atoms.imag]),
+                                np.r_[matrix[:, 0].real, matrix[:, 0].imag], rcond=None)[0]
+        reconstructed = (atoms * powers) @ atoms.conj().T
+        matrix_residual = float(np.linalg.norm(reconstructed - matrix) / np.linalg.norm(matrix))
+        valid, diagnostics = self._support_certificate(support, solver_eps)
+        tolerance = diagnostics["certificate_tolerance"]
+        if (not valid or matrix_residual > tolerance
+                or np.any(powers < -tolerance * abs(matrix[0, 0]))):
+            return None
+        return support, {"method": "full_rank_vandermonde", "nonunique": True,
+                         "matrix_relative_residual": matrix_residual, **diagnostics}
+
+    def get_spectrum(self, left_lim, right_lim, lam, num_nu=250, threshold=1e-2,
+                     w_exp=None, plot=True, return_coeff=False, *, method="primal",
+                     solver_eps=1e-8, max_iters=30000, rank_rtol=1e-6,
+                     full_rank_strategy="auto"):
+        """Recover signed angular frequencies using this class's ANM SDP.
+
+        The default primal path extracts support from the optimized Toeplitz
+        matrix, so flat dual polynomials do not require peak picking. Numerical
+        rank uses max(rank_rtol, 10*solver_eps). For full rank, auto first tries
+        a certified positive-cosine representative, then a decomposition of
+        the original matrix. These are explicitly nonunique. 'vandermonde'
+        skips the cosine representative; 'unresolved' retains empty output.
+        The original optimized matrix and rank are preserved. No true
+        model order or frequencies are used (w_exp is only a plot annotation).
+
+        method='dual' retains thresholded dual-grid extraction. num_nu controls
+        plotting/the dual grid; threshold applies only to method='dual'. Limits
+        select an output band no wider than one sampling alias period; they do
+        not impose a frequency prior on the SDP. Shifted uniform grids work.
+
+        return_coeff still returns dual magnitudes, NOT probability weights.
+        Fitted complex amplitudes of the denoised signal are in amplitudes_.
+        """
+        self._validate_solver_parameters(lam, solver_eps, max_iters)
+        alias_period = 2*np.pi/self.dt
+        if (not np.isfinite(left_lim) or not np.isfinite(right_lim)
+                or right_lim <= left_lim or right_lim-left_lim > alias_period*(1+1e-10)):
+            raise ValueError("frequency limits must span at most one sampling alias period")
+        if int(num_nu) != num_nu or num_nu < 3:
+            raise ValueError("num_nu must be an integer >= 3")
+        if not np.isfinite(threshold) or threshold <= 0:
+            raise ValueError("threshold must be finite and positive")
+        if not np.isfinite(rank_rtol) or rank_rtol <= 0:
+            raise ValueError("rank_rtol must be finite and positive")
+        if full_rank_strategy not in ("auto", "vandermonde", "unresolved"):
+            raise ValueError("full_rank_strategy must be auto, vandermonde, or unresolved")
+        sample_index_time = np.arange(self.n)*self.dt
+        self.amplitudes_ = np.array([], dtype=complex)
+        self.support_is_nonunique_ = False
+        self.support_diagnostics_ = {}
+        if method == "primal":
+            self.get_u_atomic_norm_minimization(self.z, lam, solver_eps=solver_eps, max_iters=max_iters)
+            matrix = (self.toeplitz_matrix_ + self.toeplitz_matrix_.conj().T)/2
+            values, vectors = np.linalg.eigh(matrix)
+            cutoff = max(max(rank_rtol, 10*solver_eps)*max(values[-1], 0.),
+                         10*solver_eps*np.max(np.abs(self.z)))
+            self.rank_ = int(np.count_nonzero(values > cutoff))
+            self.eigenvalues_ = values
+            if self.rank_ == 0:
+                omega_k = np.array([])
+                self.support_diagnostics_ = {"method": "zero_rank", "nonunique": False}
+                self.spectrum_status_ = f"zero primal rank ({self.solver_status_})"
+            elif self.rank_ == self.n:
+                self.support_is_nonunique_ = True
+                result = self._positive_cosine_support(solver_eps) if full_rank_strategy == "auto" else None
+                if result is None and full_rank_strategy != "unresolved":
+                    try:
+                        result = self._full_rank_vandermonde_support(matrix, solver_eps)
+                    except (np.linalg.LinAlgError, ValueError):
+                        result = None
+                if result is None:
+                    omega_k = np.array([])
+                    self.support_diagnostics_ = {"method": "unresolved", "nonunique": True}
+                    reason = "disabled" if full_rank_strategy == "unresolved" else "certificate failed"
+                    self.spectrum_status_ = f"unresolved: full primal rank; {reason} ({self.solver_status_})"
+                else:
+                    omega_k, self.support_diagnostics_ = result
+                    self.spectrum_status_ = (f"nonunique {self.support_diagnostics_['method']} representative "
+                                             f"({self.solver_status_})")
+            else:
+                basis = vectors[:, -self.rank_:]
+                shift = np.linalg.lstsq(basis[:-1], basis[1:], rcond=None)[0]
+                roots = np.linalg.eigvals(shift)
+                omega_k = np.angle(roots)/self.dt
+                self.support_diagnostics_ = {"method": "primal_subspace", "nonunique": False}
+                self.spectrum_status_ = f"primal SDP support ({self.solver_status_})"
+            if omega_k.size:
+                omega_k = (omega_k - left_lim) % alias_period + left_lim
+                omega_k[np.isclose(omega_k, left_lim+alias_period, rtol=0, atol=1e-10/self.dt)] = left_lim
+                design = np.exp(1j*np.outer(self.t, omega_k))
+                amplitudes = np.linalg.lstsq(design, self.denoised_signal_, rcond=None)[0]
+                inside = omega_k <= right_lim + 1e-10/self.dt
+                omega_k, amplitudes = omega_k[inside], amplitudes[inside]
+                order = np.argsort(-np.abs(amplitudes), kind="stable")
+                omega_k, self.amplitudes_ = omega_k[order], amplitudes[order]
+            self.solver_diagnostics_["support_extraction"] = self.support_diagnostics_.copy()
+            p = self.dual_coefficients_
+            P_k = abs(np.exp(-1j*np.outer(omega_k, sample_index_time)) @ p)
+        elif method == "dual":
+            p = self.get_polynomial(self.z, noise=True, lam=lam,
+                                    solver_eps=solver_eps, max_iters=max_iters)
+            grid = np.linspace(left_lim, right_lim, int(num_nu))
+            magnitude = abs(np.exp(-1j*np.outer(grid, sample_index_time)) @ p)
+            accepted = abs(1-magnitude) < threshold
+            order = np.argsort(-magnitude[accepted], kind="stable")
+            omega_k, P_k = grid[accepted][order], magnitude[accepted][order]
+            self.spectrum_status_ = f"dual grid ({self.solver_status_})"
+        else:
+            raise ValueError("method must be 'primal' or 'dual'")
         if plot:
+            grid = np.linspace(left_lim, right_lim, int(num_nu))
+            magnitude = abs(np.exp(-1j*np.outer(grid, sample_index_time)) @ p)
+            plt.plot(grid, magnitude, label="Dual magnitude")
+            plt.axhline(y=1, color="green")
+            for frequency in omega_k:
+                plt.axvline(frequency, color="tab:blue", ls=":", alpha=.5)
+            for frequency in (() if w_exp is None else w_exp):
+                plt.axvline(frequency, color="red", ls=":")
+                plt.axvline(-frequency, color="red", ls=":")
             plt.xlabel(r"$\omega$")
             plt.ylabel(r"$|P(\omega)|$")
-            plt.plot(omega_Anm, P)
-            plt.axhline(y=1, color = "green")
-            if w_exp:
-                for w in w_exp:
-                    plt.axvline(x=w, color="red", ls=":")
-                    plt.axvline(x=-w, color="red", ls=":")
-
-        if return_coeff:
-            return omega_k, P_k
-        return omega_k
+        return (omega_k, P_k) if return_coeff else omega_k
 
 # Analysis Error
 def remove_near_freq(omega_k, P_k, threshold=0.01 * 2 * np.pi):
@@ -380,9 +666,60 @@ def select_unique_quasienergies(w_k, c_k, threshold=1e-6):
     return np.array(w_sel), np.array(c_sel)
 
 
+def _flat_error_components(truth, p, estimated, q, frequency_scale):
+    """Flat distance on the frequency line, divided by the reference mass.
+
+    Solve the 1D transport problem as flow between adjacent sorted locations.
+    A unit of mass costs distance/frequency_scale to move, or 1 to create/delete.
+    This sparse LP is equivalent to the pairwise transport formulation of
+    generalized Wasserstein-1 (Piccoli--Rossi, arXiv:1304.7014).
+    """
+    total = p.sum()
+    locations, indices = np.unique(np.r_[truth, estimated], return_inverse=True)
+    balance = np.zeros(locations.size)
+    np.add.at(balance, indices[:len(p)], p / total)
+    np.add.at(balance, indices[len(p):], -q / total)
+    # Cancel weight at identical locations, then scale the residual mass so
+    # tiny amplitude errors are not discarded by an absolute LP tolerance.
+    mass_scale = np.abs(balance).sum()
+    transport = missing = extra = 0.0
+    if mass_scale > 0:
+        size = locations.size
+        gaps = np.diff(locations) / frequency_scale
+        incidence = diags([np.ones(size - 1), -np.ones(size - 1)],
+                          [0, -1], shape=(size, size - 1), format="csc")
+        constraints = hstack([incidence, -incidence, eye(size), -eye(size)], format="csc")
+        costs = np.r_[gaps, gaps, np.ones(2 * size)]
+        solution = linprog(
+            costs, A_eq=constraints, b_eq=balance / mass_scale,
+            bounds=(0, None), method="highs",
+            options={"primal_feasibility_tolerance": 1e-10,
+                     "dual_feasibility_tolerance": 1e-10},
+        )
+        if not solution.success:
+            raise RuntimeError(f"Flat-distance transport failed: {solution.message}")
+        flow_end = 2 * (size - 1)
+        transport = float(costs[:flow_end] @ solution.x[:flow_end] * mass_scale)
+        missing = float(solution.x[flow_end:flow_end + size].sum() * mass_scale)
+        extra = float(solution.x[flow_end + size:].sum() * mass_scale)
+    return {"error_transport": transport, "error_missing": missing,
+            "error_extra": extra, "error_unmatched": missing + extra,
+            "reconstruction_error": transport + missing + extra}
+
+
 def get_error_components(c_k, omega_k, c_k_exp, omega_k_exp, *,
-                         frequency_scale=np.pi, group_atol=1e-8):
-    """Coefficient-sensitive cosine-spectrum error with partial 1:1 matching.
+                         frequency_scale=np.pi, group_atol=1e-8, metric="matching"):
+    """Cosine-spectrum error: metric='flat' or legacy metric='matching'.
+
+    'flat' is generalized Wasserstein-1: move weight at cost |w-v|/frequency_scale
+    per unit, or delete/create it at unit cost, then divide by reference mass S.
+    Weight may split across several peaks. Returns error_transport,
+    error_missing, error_extra, error_unmatched and reconstruction_error.
+    No independent probability normalization or finite-window smoothing is used.
+
+    The default 'matching' preserves earlier callers and returns the original
+    coefficient-sensitive partial 1:1 score, described below. The Heisenberg
+    analysis explicitly selects 'flat' as its primary metric.
 
     Group |omega| degeneracies and sum nonnegative probability weights first.
     With reference total S, a real-to-real match (i,j) costs
@@ -395,6 +732,8 @@ def get_error_components(c_k, omega_k, c_k_exp, omega_k_exp, *,
     Returns scalar components and counts after grouping. See README.md for the
     formula, interpretation, edge cases and usage examples.
     """
+    if metric not in ("matching", "flat"):
+        raise ValueError("metric must be 'flat' or 'matching'")
     if not np.isfinite(frequency_scale) or frequency_scale <= 0:
         raise ValueError("frequency_scale must be finite and positive")
     truth, p = group_cosine_spectrum(omega_k_exp, c_k_exp, atol=group_atol)
@@ -402,6 +741,10 @@ def get_error_components(c_k, omega_k, c_k_exp, omega_k_exp, *,
     total = p.sum()
     if not np.isfinite(total) or total <= 0:
         raise ValueError("The reference must have finite positive total probability weight")
+    if not np.isfinite(q.sum()):
+        raise ValueError("The estimate must have finite total probability weight")
+    if metric == "flat":
+        return _flat_error_components(truth, p, estimated, q, frequency_scale)
     n, m = len(p), len(q)
     frequency_cost = ((p[:, None] + q[None, :]) / (2 * total)
                       * (abs(truth[:, None] - estimated[None, :]) / frequency_scale))
@@ -436,11 +779,12 @@ def get_error_components(c_k, omega_k, c_k_exp, omega_k_exp, *,
     }
 
 
-def get_error(c_k, omega_k, c_k_exp, omega_k_exp, *, frequency_scale=np.pi, group_atol=1e-8):
-    """Return the total partial-matching error; see get_error_components."""
+def get_error(c_k, omega_k, c_k_exp, omega_k_exp, *, frequency_scale=np.pi,
+              group_atol=1e-8, metric="matching"):
+    """Return the selected spectrum error; use metric='flat' for flat distance."""
     return get_error_components(c_k, omega_k, c_k_exp, omega_k_exp,
                                 frequency_scale=frequency_scale,
-                                group_atol=group_atol)["reconstruction_error"]
+                                group_atol=group_atol, metric=metric)["reconstruction_error"]
 
 
 # PROBABLY THERE IS A BUG WITH THE FIT!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
